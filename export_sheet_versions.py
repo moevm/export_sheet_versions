@@ -8,6 +8,13 @@ export_sheet_versions.py — выгружает все версии (ревиз�
 Запуск:
     python3 export_sheet_versions.py SPREADSHEET_ID "Имя листа" --creds service_account.json --out versions
 
+Возобновление после обрыва:
+    - ревизии, для которых CSV уже лежит в --out, пропускаются без запроса к API
+      (распознаётся по revision_id в имени файла);
+    - временные ошибки (сеть, 429, 5xx) повторяются с экспоненциальной задержкой;
+    - запись атомарная: сначала пишется файл *.part, затем он переименовывается,
+      поэтому неполных CSV не остаётся.
+
 Требования:
     - в GCP-проекте включён Google Drive API;
     - сервисный аккаунт имеет доступ на чтение к таблице (добавлен как читатель).
@@ -18,6 +25,7 @@ import io
 import os
 import re
 import time
+import zipfile
 
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.service_account import Credentials
@@ -28,6 +36,17 @@ import requests
 
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+MAX_ATTEMPTS = 5                 # всего попыток на один запрос
+BACKOFF_BASE = 1.0               # задержка перед повтором: 1, 2, 4, 8 секунд
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+PART_SUFFIX = ".part"            # временный файл до успешной записи
+PAUSE_BETWEEN_DOWNLOADS = 0.2    # бережём квоту API
+
+
+def sanitize(text):
+    """Делает строку безопасной для имени файла."""
+    return re.sub(r'[\\/:*?"<>|\s]+', "_", text)
 
 
 def list_revisions(drive, file_id):
@@ -54,6 +73,13 @@ def get_xlsx_url(drive, file_id, revision_id):
     return rev.get("exportLinks", {}).get(XLSX_MIME)
 
 
+def download_xlsx(session, url):
+    """Скачивает xlsx-экспорт и возвращает его содержимое в байтах."""
+    resp = session.get(url, timeout=120)
+    resp.raise_for_status()
+    return resp.content
+
+
 def read_sheet(xlsx_bytes, sheet_name):
     """Возвращает строки указанного листа из xlsx-файла (KeyError, если листа нет)."""
     wb = load_workbook(io.BytesIO(xlsx_bytes), read_only=True, data_only=True)
@@ -64,6 +90,58 @@ def read_sheet(xlsx_bytes, sheet_name):
                 for row in wb[sheet_name].iter_rows(values_only=True)]
     finally:
         wb.close()
+
+
+def is_retryable(exc):
+    """Стоит ли повторить запрос при этой ошибке (сетевой сбой, 429, 5xx)."""
+    if isinstance(exc, HttpError):
+        return exc.resp.status in RETRY_STATUSES
+    if isinstance(exc, requests.HTTPError):
+        return exc.response is not None and exc.response.status_code in RETRY_STATUSES
+    return isinstance(exc, (requests.RequestException, OSError))
+
+
+def with_retries(func, *args, what):
+    """Вызывает func(*args), повторяя временные ошибки с экспоненциальной задержкой."""
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            return func(*args)
+        except Exception as e:
+            if attempt == MAX_ATTEMPTS or not is_retryable(e):
+                raise
+            delay = BACKOFF_BASE * 2 ** (attempt - 1)
+            print(f"    {what}: попытка {attempt} не удалась ({e}), повтор через {delay:g} с")
+            time.sleep(delay)
+
+
+def revision_filename(safe_name, rev_id, modified_time):
+    """Имя файла: {лист}_{revision_id}_{время}.csv — revision_id делает имя уникальным."""
+    ts = modified_time[:19].replace(":", "-")
+    return f"{safe_name}_{sanitize(rev_id)}_{ts}.csv"
+
+
+def find_saved_revisions(out_dir, safe_name):
+    """Множество (санитизированных) revision_id, CSV для которых уже лежит в out_dir."""
+    pattern = re.compile(
+        re.escape(safe_name) + r"_(?P<rev>.+)_\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.csv"
+    )
+    saved = set()
+    if not os.path.isdir(out_dir):
+        return saved
+    for fname in os.listdir(out_dir):
+        m = pattern.fullmatch(fname)
+        if m:
+            saved.add(m.group("rev"))
+    return saved
+
+
+def remove_stale_parts(out_dir, safe_name):
+    """Удаляет *.part, оставшиеся от оборванной записи предыдущего запуска."""
+    if not os.path.isdir(out_dir):
+        return
+    for fname in os.listdir(out_dir):
+        if fname.startswith(safe_name + "_") and fname.endswith(".csv" + PART_SUFFIX):
+            os.remove(os.path.join(out_dir, fname))
 
 
 def main():
@@ -79,40 +157,61 @@ def main():
     drive = build("drive", "v3", credentials=creds, cache_discovery=False)
     session = AuthorizedSession(creds)
 
-    revisions = list_revisions(drive, args.spreadsheet_id)
+    revisions = with_retries(list_revisions, drive, args.spreadsheet_id, what="список ревизий")
     if args.limit > 0:
         revisions = revisions[-args.limit:]
-    print(f"Найдено версий: {len(revisions)}")
+    total = len(revisions)
+    print(f"Найдено версий: {total}")
 
     os.makedirs(args.out, exist_ok=True)
-    safe_name = re.sub(r'[\\/:*?"<>|\s]+', "_", args.sheet_name)
-    saved = 0
+    safe_name = sanitize(args.sheet_name)
+    remove_stale_parts(args.out, safe_name)
+    already = find_saved_revisions(args.out, safe_name)
+    already_count = sum(1 for r in revisions if sanitize(r["id"]) in already)
+    print(f"Уже сохранено ранее (будут пропущены): {already_count}")
+
+    saved = existed = failed = 0
 
     for i, rev in enumerate(revisions, 1):
+        rev_id = rev["id"]
+
+        if sanitize(rev_id) in already:
+            existed += 1
+            print(f"[{i}/{total}] уже есть, пропуск: ревизия {rev_id}")
+            continue
+
         try:
-            url = get_xlsx_url(drive, args.spreadsheet_id, rev["id"])
+            url = with_retries(get_xlsx_url, drive, args.spreadsheet_id, rev_id,
+                               what=f"ссылка на экспорт {rev_id}")
             if not url:
-                print(f"[{i}] пропуск: для ревизии {rev['id']} нет ссылки на экспорт")
+                print(f"[{i}/{total}] пропуск: для ревизии {rev_id} нет ссылки на экспорт")
+                failed += 1
                 continue
-            resp = session.get(url, timeout=120)
-            resp.raise_for_status()
-            rows = read_sheet(resp.content, args.sheet_name)
+            content = with_retries(download_xlsx, session, url, what=f"скачивание {rev_id}")
+            rows = read_sheet(content, args.sheet_name)
         except KeyError:
-            print(f"[{i}] пропуск: лист «{args.sheet_name}» отсутствует в этой версии")
+            print(f"[{i}/{total}] пропуск: лист «{args.sheet_name}» отсутствует в этой версии")
+            failed += 1
             continue
-        except (HttpError, requests.HTTPError) as e:
-            print(f"[{i}] ошибка API для ревизии {rev['id']}: {e}")
+        except (HttpError, requests.RequestException, OSError, zipfile.BadZipFile) as e:
+            print(f"[{i}/{total}] ошибка для ревизии {rev_id}: {e}")
+            failed += 1
             continue
 
-        ts = rev["modifiedTime"][:19].replace(":", "-")
-        path = os.path.join(args.out, f"{safe_name}_{i:04d}_{ts}.csv")
-        with open(path, "w", newline="", encoding="utf-8") as f:
+        # Атомарная запись: пишем во временный файл и переименовываем после успеха.
+        path = os.path.join(args.out, revision_filename(safe_name, rev_id, rev["modifiedTime"]))
+        part_path = path + PART_SUFFIX
+        with open(part_path, "w", newline="", encoding="utf-8") as f:
             csv.writer(f).writerows(rows)
-        saved += 1
-        print(f"[{i}/{len(revisions)}] {path}")
-        time.sleep(0.2)  # бережём квоту API
+        os.replace(part_path, path)
 
-    print(f"Готово: сохранено {saved} из {len(revisions)} версий в папку '{args.out}'")
+        already.add(sanitize(rev_id))
+        saved += 1
+        print(f"[{i}/{total}] {path}")
+        time.sleep(PAUSE_BETWEEN_DOWNLOADS)
+
+    print(f"Готово: сохранено {saved}, уже были {existed}, не удалось {failed} "
+          f"из {total} версий в папке '{args.out}'")
 
 
 if __name__ == "__main__":
